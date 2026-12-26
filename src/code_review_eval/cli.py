@@ -29,7 +29,14 @@ def _build_backends_from_responses(responses: dict[str, list[str]]):
 
 def cmd_eval(args) -> int:
     # 1) 构建评测集（可选）
-    if args.synthetic or args.repo:
+    # 仅在没有现成评测集时默认生成样本，避免评测命令覆盖已有标注。
+    synthetic = args.synthetic
+    if synthetic is None:
+        synthetic = 0 if Path(args.benchmark).exists() or args.repo else 200
+    if synthetic < 0:
+        print("--synthetic 不能为负数", file=sys.stderr)
+        return 1
+    if synthetic or args.repo:
         from .datasets.pipeline import build_dataset
 
         token = None
@@ -37,7 +44,7 @@ def cmd_eval(args) -> int:
             token = Path(args.token_file).read_text(encoding="utf-8").strip()
         build_dataset(
             output=args.benchmark,
-            synthetic_count=args.synthetic or 0,
+            synthetic_count=synthetic,
             repo=args.repo,
             token=token,
             pr_per_page=args.pr_per_page,
@@ -45,6 +52,9 @@ def cmd_eval(args) -> int:
         )
 
     # 2) 加载评测集
+    if not Path(args.benchmark).is_file():
+        print(f"找不到评测集：{args.benchmark}", file=sys.stderr)
+        return 1
     samples = load_samples(args.benchmark)
     if not samples:
         print(f"评测集为空：{args.benchmark}", file=sys.stderr)
@@ -103,7 +113,8 @@ def cmd_eval(args) -> int:
         print(f"通过：{'是' if gate_result.passed else '否'}（退出码 {gate_result.exit_code}）")
         for c in gate_result.checks:
             flag = "OK" if c["ok"] else "FAIL"
-            print(f"  [{flag}] {c['backend']} {c['metric']}={c['value']} >= {c['threshold']}")
+            value = c["value"] if c["value"] is not None else "missing"
+            print(f"  [{flag}] {c['backend']} {c['metric']}={value} {c['operator']} {c['threshold']}")
 
     return gate_result.exit_code if gate_result else 0
 
@@ -114,7 +125,9 @@ def main() -> None:
 
     p = sub.add_parser("eval", help="构建评测集并评测")
     p.add_argument("--benchmark", default="data/benchmark.jsonl")
-    p.add_argument("--synthetic", type=int, default=200)
+    p.add_argument(
+        "--synthetic", type=int, help="重建评测集的合成样本数。默认复用已有文件，无文件且无 --repo 时生成 200 条"
+    )
     p.add_argument("--repo", default=None)
     p.add_argument("--pr-per-page", type=int, default=10)
     p.add_argument("--token-file", default=None)

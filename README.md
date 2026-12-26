@@ -41,7 +41,7 @@ python -m pytest -q
 creh eval --benchmark data/samples.jsonl --synthetic 0 --dashboard dashboard.html
 ```
 
-- **使用已有数据时请传 `--synthetic 0`，并省略 `--repo`。** [CLI](src/code_review_eval/cli.py) 默认请求生成 200 条合成样本，会重写 `--benchmark` 指定的文件。
+- [CLI](src/code_review_eval/cli.py) 默认复用已有评测集。目标文件不存在且未指定数据源时，默认生成 200 条合成样本。传入 `--synthetic 0` 并省略 `--repo` 可要求只读已有数据。传入正数或指定 `--repo` 会重建目标文件。
 - **上面的 `creh eval` 预期退出码为 1。** 未指定 `--model` 时，[异步模拟后端](src/code_review_eval/async_eval.py) 每次都返回空意见。即使格式合规，所有标注缺陷也都会漏报，F1 为 0，低于默认阈值 0.5。两组模拟响应的对照实验请运行 `python demo.py`。
 - [运行记录](src/code_review_eval/runstore.py)保存在 `runs/<run_id>/run.json` 和 `report.md`。打开 `dashboard.html` 可检查跨模型指标、各类漏报、严重缺陷明细，以及多次运行后的 F1 趋势。
 
@@ -149,7 +149,9 @@ write_dashboard(extract_from_report(result["report"]), "comparison.html")
 print(result["gate_result"].to_dict())
 ```
 
-[质量门禁](src/code_review_eval/gate.py)按模型逐项检查最低阈值。示例中 `model-a` 的 F1 和 Recall 都低于要求，整体检查失败。接入 CI 时可在脚本末尾加入 `raise SystemExit(result["gate_result"].exit_code)`，通过返回 0，未通过返回 1。
+[质量门禁](src/code_review_eval/gate.py)逐个检查模型。F1、Precision、Recall、`parse_rate` 和 `format_ok_rate` 设置下限，严重漏报数 `missed_critical_count`、误报数 `false_positive_count` 和调用失败数 `failed` 设置上限。指定的指标缺失时检查失败。例如 `{"parse_rate": 0.99, "missed_critical_count": 0}` 要求解析率至少 99%，且不能漏掉严重缺陷。
+
+示例中 `model-a` 的 F1 和 Recall 都低于要求，整体检查失败。接入 CI 时可在脚本末尾加入 `raise SystemExit(result["gate_result"].exit_code)`，通过返回 0，未通过返回 1。
 
 ## 开发与后续计划
 

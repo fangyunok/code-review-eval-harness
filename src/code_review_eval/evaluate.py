@@ -163,6 +163,9 @@ def evaluate_async(
             )
         )
         metrics_by_backend[name] = {
+            "parse_rate": harness_metrics["parse_rate"],
+            "format_ok_rate": harness_metrics["format_ok_rate"],
+            "failed": failed,
             "f1": model_metrics["f1"],
             "precision": model_metrics["precision"],
             "recall": model_metrics["recall"],

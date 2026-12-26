@@ -15,6 +15,9 @@ from typing import Any
 EXIT_PASS = 0
 EXIT_FAIL = 1
 
+# 错误次数是上限。阈值 0 表示不能发生此类错误。
+_LOWER_IS_BETTER = {"missed_critical_count", "false_positive_count", "failed"}
+
 
 @dataclass
 class GateResult:
@@ -29,12 +32,12 @@ class GateResult:
 class QualityGate:
     """对评测结果做阈值否决。
 
-    规则：对每个后端，检查指定指标是否达到阈值；
-    任一后端不达标即整体不通过。
+    错误次数不得超过上限，其余指标不得低于下限。
+    指标缺失或任一后端不达标时，整体不通过。
     """
 
     def __init__(self, thresholds: dict[str, float]):
-        # thresholds: {metric: min_value}，如 {"f1": 0.7, "recall": 0.6}
+        # 例如 {"f1": 0.7, "missed_critical_count": 0}
         self.thresholds = thresholds
 
     def check(self, metrics_by_backend: dict[str, dict[str, float]]) -> GateResult:
@@ -42,8 +45,9 @@ class QualityGate:
         all_pass = True
         for backend, metrics in metrics_by_backend.items():
             for metric, threshold in self.thresholds.items():
-                value = metrics.get(metric, 0.0)
-                ok = value >= threshold
+                value = metrics.get(metric)
+                upper = metric in _LOWER_IS_BETTER
+                ok = value is not None and (value <= threshold if upper else value >= threshold)
                 if not ok:
                     all_pass = False
                 checks.append(
@@ -51,6 +55,7 @@ class QualityGate:
                         "backend": backend,
                         "metric": metric,
                         "value": value,
+                        "operator": "<=" if upper else ">=",
                         "threshold": threshold,
                         "ok": ok,
                     }
@@ -66,8 +71,7 @@ def detect_regression(
 ) -> dict[str, Any]:
     """对比历史，识别指标退化。
 
-    tolerance 是允许的波动幅度：当前值比历史低超过 tolerance 才判定为退化，
-    避免噪声导致误报。
+    错误数增加或其他指标下降超过 tolerance 时判定为退化。
     """
     if previous is None:
         return {"regressed": False, "metric": metric, "current": current.get(metric), "previous": None}
@@ -75,7 +79,10 @@ def detect_regression(
     curr_value = current.get(metric)
     if prev_value is None or curr_value is None:
         return {"regressed": False, "metric": metric, "current": curr_value, "previous": prev_value}
-    regressed = curr_value < prev_value - tolerance
+    if metric in _LOWER_IS_BETTER:
+        regressed = curr_value > prev_value + tolerance
+    else:
+        regressed = curr_value < prev_value - tolerance
     return {
         "regressed": regressed,
         "metric": metric,
