@@ -1,281 +1,157 @@
-# code-review-eval-harness
+# Code Review Eval Harness · AI 代码评审评测
 
 [![test](https://github.com/fangyunok/code-review-eval-harness/actions/workflows/test.yml/badge.svg)](https://github.com/fangyunok/code-review-eval-harness/actions/workflows/test.yml)
 [![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-blue)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-代码评审 Agent 双层评测框架：用可复现的评测集 + 双层评测（Harness / Model）+ 异步并发执行 + 质量门禁，量化「AI 代码评审工具（ai-review）」到底评得准不准，并把结果接进 CI 当质量否决项。
+用同一批代码变更，比较多个 AI 评审工具**发现了哪些缺陷、漏掉了什么、误报了多少**。评测分两步，先检查返回的 JSON 能否解析，再把每条意见与已标注的缺陷逐一匹配。报告单独列出被漏掉的严重缺陷。
 
-## 先看结论
+[5 份评审样本](data/samples.jsonl) · [离线演示](demo.py) · [示例看板文件](examples/dashboard.html) · [缺陷匹配算法](src/code_review_eval/aligner.py)
 
-**工程质量**：51 个单元测试全过，`ruff`（lint + format）与 `mypy`（类型检查）零告警，CI 在 Python 3.10 / 3.11 / 3.12 三版本矩阵下全绿。
+## 从一处漏报看两组结果
 
-| 能力 | 指标 | 说明 |
-| --- | --- | --- |
-| 评测集管线 | 真实 PR 抽取 + 合成生成 + 去重/完整性/一致性校验 | 从真实研发链路整理评测用例，规模化可扩展 |
-| 工程脚手架稳定性 | 解析成功率 / 格式合规率 | Harness 层，隔离工程噪声 |
-| 模型评审能力 | Precision / Recall / F1 | Model 层，字段级缺陷对齐打分 |
-| 对齐算法 | 位置区间重叠 + 类型强约束 + 可选语义嵌入 | 容忍行号偏移、区分语义、可插拔 embedding |
-| 失败归因 | 按缺陷类型 / 严重度 / 产品线聚合漏报 | 定位「哪类缺陷漏得最多」 |
-| 异步并发 | 并发度 / 重试 / 超时 / 失败隔离 | 吞吐从串行到批量 |
-| 可复现 | run_id + 配置快照 + 结构化产物 | 每次评测可追溯、可重现 |
-| 质量门禁 | 阈值否决 + 语义化退出码 | 评测结果作为质量否决项接入 CI |
-| 工程规范 | ruff / mypy / pre-commit / Makefile / CI 矩阵 | 代码质量有门禁，多版本 Python 验证 |
+[第 5 条样本](data/samples.jsonl#L5) 在同一行标注了两个问题。`model-a` 发现文件未关闭，却漏掉异常处理。`model-b` 两个都报了，还给出一条标注之外的意见，计为误报。
 
-## 为什么是「双层」评测
+| 预设响应 | 命中 | 漏报 | 误报 | Precision | Recall | F1 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `model-a` | 3 | 3 | 0 | 1.0000 | 0.5000 | 0.6667 |
+| `model-b` | 6 | 0 | 1 | 0.8571 | 1.0000 | 0.9231 |
 
-评测对象是两个不同的东西，不是把同一个东西评两遍：
+表中汇总了 5 份代码变更、6 处标注缺陷。[演示脚本](demo.py) 使用两组固定响应，便于核对计算过程。这些分数仅用于演示，不能代表线上模型的效果。
 
-- **Harness 层**：评「调用脚手架」——统一 LLM 接口、结构化 prompt、JSON 可解析性、格式合规率。这一层保证的是「模型输出能被稳定地拿来做评测」，隔离的是工程噪声。
-- **Model 层**：评「模型评审能力」——把模型输出的评审意见和人工标注的标准缺陷做**字段级对齐**，算 Precision / Recall / F1，区分「漏报关键 bug」和「误报」。
+## 离线运行
 
-先保证 Harness 稳定，Model 层的分数才可信。
-
-## 对齐算法（Model 层的核心）
-
-模型输出的措辞和位置几乎不可能与标注逐字相同，对齐用三层信号取加权最高分：
-
-1. **位置区间重叠**：location 解析成「文件 + 行号区间」，用行号距离衰减打分，容忍 ±几行的偏移（比字符串相等鲁棒得多）；
-2. **类型强约束**：缺陷类型不同直接判定不匹配，避免位置巧合导致的乱配；
-3. **语义相似**（可选）：用 embedding 算「意见文本」与「缺陷描述」的语义距离，措辞完全不同也能识别同一件事。默认零依赖词法兜底，接 `[embeddings]` 可插拔 embedding 模型。
-
-## 快速开始
+Python 3.10+ 即可运行演示，无需安装第三方依赖或配置密钥。
 
 ```bash
-# 依赖仅需 Python 3.10+，核心评测零第三方依赖
-pip install -e ".[dev]"   # 跑测试；可选 openai 后端 ".[openai]"、语义对齐 ".[embeddings]"
-
-# 一键质量门禁（测试 + lint + 类型检查）
-make check
-
-# 跑单元测试
-pytest -q
-
-# 构建评测集（合成 200 条，确定性可复现）
-python -m code_review_eval.datasets.pipeline --output data/benchmark.jsonl --synthetic 200
-
-# 工业级评测：构建 + 异步评测 + 质量门禁（退出码 0=通过 1=不通过）
-creh eval --benchmark data/benchmark.jsonl --synthetic 50 --thresholds '{"f1": 0.5}'
-
-# 真实数据验证（需 GitHub token，网络正常时运行）
-python scripts/verify_real_data.py --repo psf/requests --token-file .gh-token
-
-# 离线演示：模拟两个模型跑完整链路
+git clone https://github.com/fangyunok/code-review-eval-harness.git
+cd code-review-eval-harness
 python demo.py
 ```
 
-## 接真实模型评测
+命令打印对照表，并写出 `reports/report.md` 和 `reports/report.json`。要看交互图表，在本地用浏览器打开 `examples/dashboard.html`。示例文件内嵌了数据和 ECharts，GitHub 页面显示的是源码。
 
-框架已实现三类真实模型后端，异步评测链路（asyncio + 重试 + 超时 + 失败隔离）可直接接：
+### 用命令行验证质量门禁
 
-| 后端 | 协议 | 依赖 | 适用 |
-| --- | --- | --- | --- |
-| `OpenAIAsyncBackend` | OpenAI 兼容 `/v1/chat/completions` | `openai` | OpenAI / DeepSeek / 通义 / Moonshot / 本地 vLLM |
-| `AnthropicAsyncBackend` | Anthropic Messages API | `anthropic` | Claude 系列 |
-| `OllamaAsyncBackend` | 本地 Ollama HTTP（零 SDK 依赖） | 无 | 本地模型离线评测 |
+安装 CLI 和开发依赖，使用已有的 5 条样本运行异步评测。
 
 ```bash
-# 安装依赖
-pip install -e ".[openai,anthropic]"
-
-# 单模型评测（用环境变量传 key，避免写进命令行历史）
-export OPENAI_API_KEY="sk-..."
-creh eval \
-  --benchmark data/benchmark.jsonl \
-  --model deepseek-chat \
-  --base-url https://api.deepseek.com/v1 \
-  --thresholds '{"f1": 0.5}'
-
-# 多模型对比：逗号分隔，同一次评测产出跨模型指标 + 归因看板
-creh eval \
-  --benchmark data/benchmark.jsonl \
-  --model deepseek-chat,gpt-4o-mini \
-  --base-url https://api.deepseek.com/v1 \
-  --thresholds '{"f1": 0.5}' \
-  --dashboard dashboard.html
+python -m pip install -e ".[dev]"
+python -m pytest -q
+creh eval --benchmark data/samples.jsonl --synthetic 0 --dashboard dashboard.html
 ```
 
-`--api-key` 也可直接传参；`--min-interval` 用于限流（如 `--min-interval 0.5` 控制每秒最多 2 次调用）。多模型对比时各模型的 base_url 需一致（不同服务分开跑）。
+- **使用已有数据时请传 `--synthetic 0`，并省略 `--repo`。** [CLI](src/code_review_eval/cli.py) 默认请求生成 200 条合成样本，会重写 `--benchmark` 指定的文件。
+- **上面的 `creh eval` 预期退出码为 1。** 未指定 `--model` 时，[异步模拟后端](src/code_review_eval/async_eval.py) 每次都返回空意见。即使格式合规，所有标注缺陷也都会漏报，F1 为 0，低于默认阈值 0.5。两组模拟响应的对照实验请运行 `python demo.py`。
+- [运行记录](src/code_review_eval/runstore.py)保存在 `runs/<run_id>/run.json` 和 `report.md`。打开 `dashboard.html` 可检查跨模型指标、各类漏报、严重缺陷明细，以及多次运行后的 F1 趋势。
 
-## 评测集管线
+## 评分方法
 
-支持两种数据来源，混合构建，统一经质量校验；支持**逗号分隔多个仓库**批量抽取，并自动生成**数据集版本快照**（manifest）：
+| 层次 | 检查内容 | 查看实现 |
+| --- | --- | --- |
+| Harness | 能否解析 JSON，`issues` 列表中的类型、严重度和描述是否合规 | [提示词和解析器](src/code_review_eval/harness.py) |
+| Model | 每条预测能否匹配标注缺陷，汇总精确率、召回率和 F1 | [对齐算法](src/code_review_eval/aligner.py) · [归因报告](src/code_review_eval/report.py) |
+
+[异步评测](src/code_review_eval/evaluate.py)会把调用失败的样本按空意见计分。因此召回率下降时，建议先看 `failed`、`parse_rate` 和 `format_ok_rate`，再查漏报清单。
+
+1. **检查类型。** 类型不同直接排除。严重度用于列出 `critical` 漏报，默认不参与匹配打分。
+2. **计算相似度。** [位置得分](src/code_review_eval/location.py)依据文件名和行距，默认行距容忍参数为 3。[文本得分](src/code_review_eval/semantic.py)默认使用词集合的 Jaccard 相似度，也可在 Python 中向 `ModelEvaluator` 注入语义匹配器。
+3. **一对一匹配。** 位置和文本各占 50%。按预测顺序选择尚未匹配且得分最高的标注，达到 0.5 即命中。未匹配的预测计为误报，剩余标注计为漏报。
+
+同一位置有多个同类型缺陷时，默认位置分本身就可能达到阈值。若需严格区分同一行的两条意见，可调整 `match_threshold` 并结合[对齐测试](tests/test_aligner.py)复核。
+
+## 使用自己的评测集
+
+[构建脚本](src/code_review_eval/datasets/pipeline.py)支持合成样本与 GitHub PR，也可混合构建。以下命令分别写入独立文件。
 
 ```bash
-# 合成数据：程序化生成，确定性可复现（seed 固定则结果一致）
-python -m code_review_eval.datasets.pipeline --synthetic 500
+# 合成样本，指定随机种子
+python -m code_review_eval.datasets.pipeline --output data/benchmark.jsonl --synthetic 200 --seed 42
 
-# 真实 PR 抽取：从 GitHub API 拉取 PR 的 diff + review comment 构造成评测集
-python -m code_review_eval.datasets.pipeline --repo pandas-dev/pandas --token-file .gh-token
+# 仅从公开 PR 抽取，需联网
+python -m code_review_eval.datasets.pipeline --output data/benchmark-pr.jsonl --synthetic 0 --repo psf/requests,pandas-dev/pandas
 
-# 多仓库批量：一次抽多个 repo 合并成 benchmark
-python -m code_review_eval.datasets.pipeline \
-  --repo psf/requests,pandas-dev/pandas,django/django \
-  --token-file .gh-token
-
-# 混合：合成 + 真实
-python -m code_review_eval.datasets.pipeline --synthetic 200 --repo psf/requests --token-file .gh-token
+# 混合构建
+python -m code_review_eval.datasets.pipeline --output data/benchmark-mixed.jsonl --synthetic 200 --repo psf/requests
 ```
 
-每次构建会在输出旁生成 `<output>.manifest.json`，记录样本数、来源仓库、seed、时间戳与内容 SHA256 哈希，让评测集可追溯、可复现。真实 PR 抽取把「已经发生的代码评审（reviewer 提出的问题）」转成标准评测样本——review comment 的位置映射为 `location`，正文映射为缺陷描述，类型/严重度通过正文关键词归类。质量校验在入库前做三道把关：字段完整性、diff 内容去重、标注一致性。
+[数据校验](src/code_review_eval/datasets/validation.py)会检查字段、标注并按 diff 去重。以第一条命令为例，`data/benchmark.manifest.json` 记录实际保留的样本数、来源、种子、时间和内容摘要。复现对比时请同时保留该文件和 JSONL。
 
-## 评测集格式
+[PR 抽取器](src/code_review_eval/datasets/github_source.py)把评审评论映射为缺陷描述和代码位置，根据关键词推断类型及严重度。检查构建输出中的 `real_collected`、`real_errors` 和 `passed`，再抽查标注质量。公开 PR 可能没有可用评论，也可能包含建议性意见。可选的 `--token-file` 指定本机凭据文件，勿将密钥提交到仓库。
 
-每条样本 = 一段代码 diff + 上下文 + 人工标注的标准缺陷列表，每条缺陷带「类型 / 严重度 / 位置」：
+### 样本格式
+
+每行存一个 JSON 对象。下面将[第 2 条样本](data/samples.jsonl#L2)展开以便阅读。
 
 ```json
 {
-  "id": "sample-001",
-  "title": "SQL 注入：字符串拼接构造查询",
-  "repo": "payment-service",
-  "context": "user_id 来自用户输入。",
-  "diff": "def get_order(user_id):\n-    ...\n+    query = \"SELECT * FROM orders WHERE user_id = '\" + user_id + \"'\"",
+  "id": "sample-002",
+  "title": "除零未防护",
+  "repo": "billing-service",
+  "context": "计算客单价，分母 divisor 可能为 0。",
+  "diff": "def average(total, count):\n-    return total / count if count else 0\n+    return total / count",
   "defects": [
-    {"id": "d001-1", "type": "security", "severity": "critical",
-     "message": "字符串拼接构造 SQL，存在注入风险", "location": "payment.py:42"}
+    {
+      "id": "d002-1",
+      "type": "logic",
+      "severity": "critical",
+      "message": "count 为 0 时发生除零错误，未做防护",
+      "location": "billing.py:18"
+    }
   ]
 }
 ```
 
-- 缺陷类型：`logic` / `security` / `performance` / `style`
-- 严重度：`critical` / `major` / `minor`
-- `location` 是对齐的关键：缺陷必须能落到具体位置，模型输出和标准答案之间才能判定「是否同一条缺陷」。
+[字段定义](src/code_review_eval/schema.py)支持 `logic`、`security`、`performance`、`style` 四类缺陷，以及 `critical`、`major`、`minor` 三档严重度。使用自建数据时，请为样本分配唯一 ID，在 diff 或上下文中提供可用于定位的文件名和行号。
 
-## 异步并发执行
+## 连接真实模型
 
-评测执行用 asyncio 并发，支持重试、超时、失败隔离：
-
-```python
-from code_review_eval.async_eval import AsyncEvaluator, FakeAsyncBackend
-from code_review_eval.harness import Harness, FakeBackend
-
-runner = AsyncEvaluator(
-    harness=Harness(FakeBackend()),
-    backend=FakeAsyncBackend(),
-    max_concurrency=8,   # 并发度
-    max_retries=3,       # 瞬时失败重试
-    timeout=60.0,        # 单次调用超时
-)
-```
-
-重试采用指数退避 + 抖动，避免同时重试打爆上游限流；单条样本失败被隔离，不拖垮整批，失败原因被记录。
-
-## 可复现 run 管理
-
-每次评测生成唯一 `run_id`，产物落到独立目录，配置快照随结果一起落盘：
-
-```
-runs/<run_id>/run.json   完整结果（固定 schema，供程序化消费）
-runs/<run_id>/report.md  人类可读报告
-```
-
-支持历史 run 的趋势对比，识别指标退化（防止「这次比上次差了」但没人发现）。
-
-## 质量门禁
-
-评测结果作为质量否决项：
-
-```python
-from code_review_eval.gate import QualityGate
-
-gate = QualityGate({"f1": 0.7, "recall": 0.6})
-result = gate.check(metrics_by_backend)
-# result.exit_code: 0=通过 1=不通过，可直接接 CI
-```
-
-## 归因可视化看板
-
-评测后可生成自包含的交互式 HTML 看板，四板块：
-
-1. **跨模型指标对比**：分组柱状图（Precision / Recall / F1）；
-2. **缺陷类型归因**：堆叠柱状图（每个模型各类缺陷的漏报数）；
-3. **critical 漏报明细**：最不能漏的缺陷，谁漏了、漏了什么；
-4. **历史趋势**：多次 run 的 F1 走向，识别退化。
+`creh eval --model` 走 [`OpenAIAsyncBackend`](src/code_review_eval/backends.py)。以下 Bash 示例假设已经在环境中设置 `OPENAI_API_KEY`、`MODEL_NAME`、`BASE_URL`，并且模型和地址属于同一服务。调用会把 diff 和上下文发送到所选端点，可能产生费用。
 
 ```bash
-# 评测同时产出看板
-creh eval --benchmark data/benchmark.jsonl --synthetic 50 --dashboard dashboard.html
-
-# 或从已有评测结果直接生成
-python -c "
-from code_review_eval.dashboard import extract_from_report, write_dashboard
-from code_review_eval.evaluate import evaluate, load_samples
-# ... 拿到 report 后：
-write_dashboard(extract_from_report(report), 'dashboard.html')
-"
+python -m pip install -e ".[openai]"
+creh eval --benchmark data/samples.jsonl --synthetic 0 \
+  --model "$MODEL_NAME" --base-url "$BASE_URL" \
+  --thresholds '{"f1": 0.5, "recall": 0.6}' \
+  --dashboard dashboard.html
 ```
 
-看板数据内嵌在 HTML 里，ECharts 也内嵌（完全离线可用，不依赖 CDN），单文件可直接浏览器打开、无需后端。
+同一端点支持多个模型时，可用逗号分隔模型名。`--concurrency`、`--timeout` 和 `--retries` 分别配置并发数、单次超时和最多尝试次数，默认值为 8、60 秒、3 次。可用 `--min-interval` 调整调用间隔。
 
-示例看板见 `examples/dashboard.html`（用「模型 A / 模型 B」对比数据生成，浏览器直接打开即可预览效果）。
+### Python 接口
 
-## 架构
+| 后端 | 调用方式 | 依赖 |
+| --- | --- | --- |
+| `OpenAIAsyncBackend` / `OpenAICompatibleBackend` | OpenAI 兼容接口，异步 / 同步 | `.[openai]` |
+| `AnthropicAsyncBackend` | Anthropic Messages，异步 | `.[anthropic]` |
+| `OllamaAsyncBackend` | 本地 Ollama HTTP，异步 | Python 标准库 |
 
-```
-评测集管线（真实 PR 抽取 + 合成生成）
-      │  质量校验（去重/完整性/一致性）
-      ▼
-评测集 (benchmark.jsonl)
-      │
-      ▼
-Harness 层 ── 统一 LLM 接口 · 结构化 JSON 输出 · 可解析性校验
-      │
-      ▼
-Model 层 ── 缺陷对齐打分（Precision / Recall / F1）
-      │
-      ├── 归因分析：哪个模型哪类缺陷漏报最多
-      ├── 质量门禁 + 语义化退出码
-      ├── run 产物落盘 + 历史趋势
-      └── 归因可视化看板（交互式 HTML）
-```
-
-## 接入真实模型
-
-框架内置三类真实模型后端（统一从 `code_review_eval` 顶层导出），异步评测链路（asyncio + 重试 + 超时 + 失败隔离）可直接接：
+下面用预设响应生成与开头相同的双模型看板。安装项目后在仓库根目录运行，可将后端替换为上表中的异步实现。
 
 ```python
-from code_review_eval import OpenAICompatibleBackend, OpenAIAsyncBackend
-
-# 同步后端（OpenAI 兼容协议，任意 /v1/chat/completions 服务均可）
-backend = OpenAICompatibleBackend(
-    base_url="https://api.openai.com/v1",   # 或本地 vLLM、DeepSeek、通义等
-    api_key="sk-...",
-    model="gpt-4o-mini",
+from code_review_eval import (
+    QualityGate, RunStore, evaluate_async, extract_from_report, load_samples, write_dashboard,
 )
+from code_review_eval.async_eval import FakeAsyncBackend
+from demo import MODEL_A_RESPONSES, MODEL_B_RESPONSES
+
+result = evaluate_async(
+    samples=load_samples("data/samples.jsonl"),
+    async_backends={
+        "model-a": FakeAsyncBackend(MODEL_A_RESPONSES),
+        "model-b": FakeAsyncBackend(MODEL_B_RESPONSES),
+    },
+    max_concurrency=1,  # 按样本顺序取用固定响应
+    run_store=RunStore(),
+    gate=QualityGate({"f1": 0.7, "recall": 0.6}),
+)
+write_dashboard(extract_from_report(result["report"]), "comparison.html")
+print(result["gate_result"].to_dict())
 ```
 
-## 目录结构
+[质量门禁](src/code_review_eval/gate.py)按模型逐项检查最低阈值。示例中 `model-a` 的 F1 和 Recall 都低于要求，整体检查失败。接入 CI 时可在脚本末尾加入 `raise SystemExit(result["gate_result"].exit_code)`，通过返回 0，未通过返回 1。
 
-```
-src/code_review_eval/
-  schema.py        数据模型（Sample / Defect / ReviewIssue）
-  harness.py       Harness 层（统一调用 + 解析校验）
-  aligner.py       Model 层（缺陷对齐 + 打分 + 归因）
-  location.py      位置区间解析（LocationSpan / 行号距离衰减）
-  semantic.py      语义匹配（cosine / 本地 ST 嵌入 / OpenAI 嵌入 / 零依赖兜底）
-  report.py        归因分析 + 报告输出
-  evaluate.py      同步 + 异步评测入口
-  async_eval.py    异步并发执行器（并发/重试/超时/隔离）
-  backends.py      真实模型后端（OpenAI 兼容 / Anthropic / 本地 Ollama，含限流）
-  runstore.py      可复现 run 管理（run_id/配置快照/趋势）
-  gate.py          质量门禁 + 退出码 + 防退化
-  dashboard.py     归因可视化看板（结论先行 + 交互式 HTML）
-  cli.py           工业级评测 CLI
-  datasets/
-    synthetic.py   合成数据生成
-    github_source.py  真实 PR 抽取（含非缺陷评论过滤）
-    validation.py  数据质量校验
-    pipeline.py    数据管线统一入口（多 repo 批量 + 版本快照 manifest）
-data/samples.jsonl   样例评测集（离线可复现）
-scripts/verify_real_data.py   真实数据验证脚本
-tests/               单元测试（核心 + 对齐 + 数据管线 + 工业级 + 看板 + 后端 + 语义）
-demo.py              离线演示入口
-Makefile             统一工程入口（test/lint/typecheck/ci）
-.pre-commit-config.yaml   提交前自动检查
-```
+## 开发与后续计划
 
-## Roadmap
-
-- 对齐策略演进：跨缺陷的细粒度字段级对齐（如「同类缺陷多条」的区分）
-- 按产品线聚合的归因看板细化
-- 评测集覆盖更多缺陷类型的扩充
+- [测试](tests/)覆盖对齐、数据构建、模型后端、并发执行及看板。[`make check`](Makefile) 依次运行 pytest、Ruff 和 mypy。[GitHub Actions](.github/workflows/test.yml) 配置了 Python 3.10、3.11、3.12 矩阵，并执行评测集构建和离线演示。
+- 后续计划包括细化同一位置的多缺陷匹配、按产品线拆分漏报统计、扩充标注类型。
